@@ -25,6 +25,7 @@ import (
 
 	tektonapi "github.com/tektoncd/pipeline/pkg/apis/pipeline/v1"
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -38,13 +39,11 @@ func main() {
 	var buildahRemoteTask string
 	var useTAMemory string
 	var useTACPU string
-	var setUseTAOnly bool
 
 	flag.StringVar(&buildahTask, "buildah-task", "", "The location of the buildah task")
 	flag.StringVar(&buildahRemoteTask, "remote-task", "", "The location of the buildah-remote task to overwrite")
-	flag.BoolVar(&setUseTAOnly, "set-use-ta-only", false, "Update version and use-trusted-artifact resources on an existing remote task without regenerating it")
-	flag.StringVar(&useTAMemory, "use-ta-memory", "", "Memory request and limit for use-trusted-artifact when --set-use-ta-only is set")
-	flag.StringVar(&useTACPU, "use-ta-cpu", "", "CPU request for use-trusted-artifact when --set-use-ta-only is set")
+	flag.StringVar(&useTAMemory, "use-ta-memory", "", "Memory request and limit for use-trusted-artifact step (if present)")
+	flag.StringVar(&useTACPU, "use-ta-cpu", "", "CPU request for use-trusted-artifact step (if present)")
 
 	opts := zap.Options{
 		Development: true,
@@ -56,20 +55,18 @@ func main() {
 		println("Must specify both buildah-task and remote-task params")
 		os.Exit(1)
 	}
-	if setUseTAOnly {
-		if err := patchUseTAOnly(buildahTask, buildahRemoteTask, useTAMemory, useTACPU); err != nil {
-			println(err.Error())
-			os.Exit(1)
-		}
-		return
-	}
 
 	task := tektonapi.Task{}
 	streamFileYamlToTektonObj(buildahTask, &task)
 
 	decodingScheme := runtime.NewScheme()
 	utilruntime.Must(tektonapi.AddToScheme(decodingScheme))
+
 	convertToSsh(&task)
+	if useTAMemory != "" || useTACPU != "" {
+		setUseTAResources(&task, useTAMemory, useTACPU)
+	}
+
 	y := printers.YAMLPrinter{}
 	b := bytes.Buffer{}
 	_ = y.PrintObj(&task, &b)
@@ -81,48 +78,6 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
-}
-
-func patchUseTAOnly(sourcePath, remotePath, memory, cpu string) error {
-	if memory == "" || cpu == "" {
-		return fmt.Errorf("--set-use-ta-only requires --use-ta-memory and --use-ta-cpu")
-	}
-	source, err := os.ReadFile(filepath.Clean(sourcePath))
-	if err != nil {
-		return err
-	}
-	verRe := regexp.MustCompile(`app\.kubernetes\.io/version:\s*["']?([^"'\s]+)["']?`)
-	sm := verRe.FindSubmatch(source)
-	if sm == nil {
-		return fmt.Errorf("version label not found in %s", sourcePath)
-	}
-	version := string(sm[1])
-
-	remoteBytes, err := os.ReadFile(filepath.Clean(remotePath))
-	if err != nil {
-		return err
-	}
-	text := string(remoteBytes)
-	loc := verRe.FindStringSubmatchIndex(text)
-	if loc == nil {
-		return fmt.Errorf("version label not found in %s", remotePath)
-	}
-	text = text[:loc[2]] + version + text[loc[3]:]
-
-	pat := regexp.MustCompile(`(?m)    computeResources:(?: \{\}|)\n(?:      .*\n)*?    image: quay\.io/konflux-ci/build-trusted-artifacts:.*\n    name: use-trusted-artifact\n`)
-	found := pat.FindStringSubmatchIndex(text)
-	if found == nil {
-		return fmt.Errorf("use-trusted-artifact computeResources block not found in %s", remotePath)
-	}
-	matched := text[found[0]:found[1]]
-	imageRe := regexp.MustCompile(`    image: quay\.io/konflux-ci/build-trusted-artifacts:.*\n    name: use-trusted-artifact\n`)
-	image := imageRe.FindString(matched)
-	if image == "" {
-		return fmt.Errorf("use-trusted-artifact image line not found in %s", remotePath)
-	}
-	block := fmt.Sprintf("    computeResources:\n      limits:\n        memory: %s\n      requests:\n        cpu: %s\n        memory: %s\n%s", memory, cpu, memory, image)
-	text = text[:found[0]] + block + text[found[1]:]
-	return os.WriteFile(filepath.Clean(remotePath), []byte(text), 0660) //#nosec G306 -- matches the mode used for generated remote tasks
 }
 
 func decodeBytesToTektonObjbytes(bytes []byte, obj runtime.Object) runtime.Object {
@@ -397,4 +352,44 @@ echo "[$(date --utc -Ins)] End remote"`
 
 	task.Spec.Params = append(task.Spec.Params, tektonapi.ParamSpec{Name: "IMAGE_APPEND_PLATFORM", Type: tektonapi.ParamTypeString, Description: "Whether to append a sanitized platform architecture on the IMAGE tag", Default: &tektonapi.ParamValue{StringVal: "false", Type: tektonapi.ParamTypeString}})
 	task.Spec.StepTemplate.Env = append(task.Spec.StepTemplate.Env, v1.EnvVar{Name: "IMAGE_APPEND_PLATFORM", Value: "$(params.IMAGE_APPEND_PLATFORM)"})
+}
+
+func setUseTAResources(task *tektonapi.Task, useTAMemory, useTACPU string) {
+	initIfNeeded := func(resources *v1.ResourceList) {
+		if *resources == nil {
+			*resources = make(v1.ResourceList)
+		}
+	}
+
+	for i := range task.Spec.Steps {
+		step := &task.Spec.Steps[i]
+		if step.Name == "use-trusted-artifact" {
+			if useTAMemory != "" {
+				mem := mustParseQuantity("use-ta-memory", useTAMemory)
+				initIfNeeded(&step.ComputeResources.Requests)
+				initIfNeeded(&step.ComputeResources.Limits)
+				step.ComputeResources.Requests[v1.ResourceMemory] = mem
+				step.ComputeResources.Limits[v1.ResourceMemory] = mem
+			}
+			if useTACPU != "" {
+				cpu := mustParseQuantity("use-ta-cpu", useTACPU)
+				initIfNeeded(&step.ComputeResources.Requests)
+				step.ComputeResources.Requests[v1.ResourceCPU] = cpu
+			}
+			return
+		}
+	}
+
+	fmt.Fprintln(os.Stderr, "WARNING: no use-trusted-artifact step found, not setting resources")
+}
+
+func mustParseQuantity(optName, optValue string) resource.Quantity {
+	if optValue == "" {
+		return resource.Quantity{}
+	}
+	quantity, err := resource.ParseQuantity(optValue)
+	if err != nil {
+		panic(fmt.Sprintf("invalid quantity for %s: %q", optName, optValue))
+	}
+	return quantity
 }

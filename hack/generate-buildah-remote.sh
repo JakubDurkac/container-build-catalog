@@ -14,6 +14,5 @@ GOTOOLCHAIN=auto GOSUMDB=sum.golang.org go build -o /tmp/buildah-remote-generato
 /tmp/buildah-remote-generator \
     --buildah-task="${ROOT}/task/buildah-oci-ta/buildah-oci-ta.yaml" \
     --remote-task="${ROOT}/task/buildah-remote-oci-ta/buildah-remote-oci-ta.yaml" \
-    --set-use-ta-only \
     --use-ta-memory=3Gi \
     --use-ta-cpu=850m
