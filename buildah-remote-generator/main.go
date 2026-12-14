@@ -25,6 +25,7 @@ import (
 
 	tektonapi "github.com/tektoncd/pipeline/pkg/apis/pipeline/v1"
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -43,8 +44,8 @@ func main() {
 	flag.StringVar(&buildahTask, "buildah-task", "", "The location of the buildah task")
 	flag.StringVar(&buildahRemoteTask, "remote-task", "", "The location of the buildah-remote task to overwrite")
 	flag.BoolVar(&setUseTAOnly, "set-use-ta-only", false, "Update version and use-trusted-artifact resources on an existing remote task without regenerating it")
-	flag.StringVar(&useTAMemory, "use-ta-memory", "", "Memory request and limit for use-trusted-artifact when --set-use-ta-only is set")
-	flag.StringVar(&useTACPU, "use-ta-cpu", "", "CPU request for use-trusted-artifact when --set-use-ta-only is set")
+	flag.StringVar(&useTAMemory, "use-ta-memory", "", "Memory request and limit for use-trusted-artifact step (if present)")
+	flag.StringVar(&useTACPU, "use-ta-cpu", "", "CPU request for use-trusted-artifact step (if present)")
 
 	opts := zap.Options{
 		Development: true,
@@ -69,7 +70,12 @@ func main() {
 
 	decodingScheme := runtime.NewScheme()
 	utilruntime.Must(tektonapi.AddToScheme(decodingScheme))
+
 	convertToSsh(&task)
+	if useTAMemory != "" || useTACPU != "" {
+		setUseTAResources(&task, useTAMemory, useTACPU)
+	}
+
 	y := printers.YAMLPrinter{}
 	b := bytes.Buffer{}
 	_ = y.PrintObj(&task, &b)
@@ -397,4 +403,44 @@ echo "[$(date --utc -Ins)] End remote"`
 
 	task.Spec.Params = append(task.Spec.Params, tektonapi.ParamSpec{Name: "IMAGE_APPEND_PLATFORM", Type: tektonapi.ParamTypeString, Description: "Whether to append a sanitized platform architecture on the IMAGE tag", Default: &tektonapi.ParamValue{StringVal: "false", Type: tektonapi.ParamTypeString}})
 	task.Spec.StepTemplate.Env = append(task.Spec.StepTemplate.Env, v1.EnvVar{Name: "IMAGE_APPEND_PLATFORM", Value: "$(params.IMAGE_APPEND_PLATFORM)"})
+}
+
+func setUseTAResources(task *tektonapi.Task, useTAMemory, useTACPU string) {
+	initIfNeeded := func(resources *v1.ResourceList) {
+		if *resources == nil {
+			*resources = make(v1.ResourceList)
+		}
+	}
+
+	for i := range task.Spec.Steps {
+		step := &task.Spec.Steps[i]
+		if step.Name == "use-trusted-artifact" {
+			if useTAMemory != "" {
+				mem := mustParseQuantity("use-ta-memory", useTAMemory)
+				initIfNeeded(&step.ComputeResources.Requests)
+				initIfNeeded(&step.ComputeResources.Limits)
+				step.ComputeResources.Requests[v1.ResourceMemory] = mem
+				step.ComputeResources.Limits[v1.ResourceMemory] = mem
+			}
+			if useTACPU != "" {
+				cpu := mustParseQuantity("use-ta-cpu", useTACPU)
+				initIfNeeded(&step.ComputeResources.Requests)
+				step.ComputeResources.Requests[v1.ResourceCPU] = cpu
+			}
+			return
+		}
+	}
+
+	fmt.Fprintln(os.Stderr, "WARNING: no use-trusted-artifact step found, not setting resources")
+}
+
+func mustParseQuantity(optName, optValue string) resource.Quantity {
+	if optValue == "" {
+		return resource.Quantity{}
+	}
+	quantity, err := resource.ParseQuantity(optValue)
+	if err != nil {
+		panic(fmt.Sprintf("invalid quantity for %s: %q", optName, optValue))
+	}
+	return quantity
 }
